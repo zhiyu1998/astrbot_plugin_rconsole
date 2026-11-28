@@ -142,7 +142,7 @@ def limit_notice_precise(duration_seconds: float, limit_seconds: float, kind: st
 # ---------------------------------------------------------------- 代理
 
 _PROXY_URL = ""
-_PROXY_PLATFORMS = ["youtube"]
+_PROXY_PLATFORMS = ["youtube", "twitter"]
 
 # httpx / yt-dlp 支持的协议
 _PROXY_SCHEMES = ("http", "https", "socks5", "socks5h", "socks4")

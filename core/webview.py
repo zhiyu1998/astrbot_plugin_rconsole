@@ -312,6 +312,14 @@ def register_view_apis(context, plugin, plugin_name: str) -> None:
         except Exception:  # noqa: BLE001
             yt_version = ""
 
+        tweety_version = ""
+        try:
+            import importlib.metadata as importlib_metadata
+
+            tweety_version = importlib_metadata.version("tweety-ns")
+        except Exception:  # noqa: BLE001
+            tweety_version = ""
+
         proxy_url = proxy_for("youtube") or ""
         proxy_info: Dict[str, Any] = {"url": proxy_url, "ok": None}
         if request.query.get("probe", "", type=str) in ("1", "true", "yes"):
@@ -345,6 +353,7 @@ def register_view_apis(context, plugin, plugin_name: str) -> None:
                     "aria2c": _which(str(config.get("ARIA2C_PATH") or "aria2c")),
                     "bbdown": _which(str(config.get("BBDOWN_PATH") or "BBDown")),
                     "yt_dlp": yt_version,
+                    "tweety": tweety_version,
                 },
                 "secrets": {
                     "bili_sessdata": bool(str(config.get("BILI_SESSDATA") or "").strip()),
@@ -354,6 +363,7 @@ def register_view_apis(context, plugin, plugin_name: str) -> None:
                     "xhh_ck": bool(str(config.get("XHH_CK") or "").strip()),
                     "wxchannel_cookie": bool(str(config.get("WXCHANNEL_COOKIE") or "").strip()),
                     "youtube_cookies": bool(str(config.get("YOUTUBE_COOKIES") or "").strip()),
+                    "twitter_cookie": bool(str(config.get("TWITTER_COOKIE") or "").strip()),
                     "xiaoyuzhou_token": bool(
                         str(config.get("XIAOYUZHOU_ACCESS_TOKEN") or "").strip()
                         or str(config.get("XIAOYUZHOU_REFRESH_TOKEN") or "").strip()

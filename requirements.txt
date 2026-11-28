@@ -4,3 +4,4 @@ bilibili-api-python>=17.3.0
 never-jscore>=2.5.2
 yt-dlp>=2025.1.15
 PySocks>=1.7.1
+tweety-ns>=2.4.1

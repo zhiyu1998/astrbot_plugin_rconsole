@@ -2,10 +2,10 @@
 R插件（AstrBot 迁移版）入口
 
 迁移自 Yunzai 版 rconsole-plugin 的 apps/tools.js，只保留解析类功能：
-抖音、哔哩哔哩、快手、微博、AcFun、小红书、米游社、小黑盒、微视、YouTube、
+抖音、哔哩哔哩、快手、微博、AcFun、小红书、米游社、小黑盒、微视、YouTube、Twitter/X、
 微信视频号、AI 总结，以及网易云音乐（单曲 / 播客链接解析）。
 
-X、Instagram、Telegram 频道消息、贴吧、最右这些解析分支没有迁移；Telegram 作为**消息平台**
+Instagram、Telegram 频道消息、贴吧、最右这些解析分支没有迁移；Telegram 作为**消息平台**
 已适配（文字先行发送、上传超时放宽、组件级重试，见 core/tgfix.py）。
 """
 
@@ -41,6 +41,8 @@ from .core.miyoushe import process_miyoushe_url
 from .core.netease import process_netease_url, quality_from_setting, send_mode_from_setting
 from .core import yuanbao as yuanbao_mod
 from .core.summary import detect_summary_target, process_summary_url
+from .core import twitter as twitter_mod
+from .core.twitter import TWITTER_ROUTE_REGEX, process_twitter_url
 from .core.weibo import process_weibo_url
 from .core.weishi import process_weishi_url
 from .core.xhs import process_xiaohongshu_url
@@ -63,6 +65,7 @@ PLATFORM_ALIASES = {
     "xiaoheihe": "小黑盒",
     "weishi": "微视",
     "youtube": "YouTube",
+    "twitter": "Twitter/X",
     "wxchannel": "微信视频号",
     "netease": "网易云",
     "xiaoyuzhou": "小宇宙",
@@ -231,8 +234,8 @@ class RPlugin(Star):
         set_aria2(self.use_aria2, self.aria2c_path)
         self.bbdown_aria2c = bool(self._cfg("BILI_BBDOWN_ARIA2C", False))
 
-        # 代理（YouTube 等需要魔法的平台）：填一个完整地址，留空即直连
-        self.proxy_platforms = self._list_cfg("PROXY_PLATFORMS", ["youtube"])
+        # 代理（YouTube / Twitter 等需要魔法的平台）：填一个完整地址，留空即直连
+        self.proxy_platforms = self._list_cfg("PROXY_PLATFORMS", ["youtube", "twitter"])
         self.proxy_url = set_proxy(str(self._cfg("PROXY_URL", "") or ""), self.proxy_platforms)
         if self.proxy_url:
             logger.info(
@@ -247,6 +250,15 @@ class RPlugin(Star):
         self.youtube_display_info = bool(self._cfg("YOUTUBE_DISPLAY_INFO", True))
         self.youtube_desc_len_limit = int(self._cfg("YOUTUBE_DESC_LEN_LIMIT", 0) or 0)
         self.youtube_max_resolution = str(self._cfg("YOUTUBE_MAX_RESOLUTION", "1080P") or "1080P")
+
+        # Twitter / X
+        self.twitter_whitelist = self._list_cfg("TWITTER_WHITELIST", [])
+        self.twitter_cookie = str(self._cfg("TWITTER_COOKIE", "") or "").strip()
+        self.twitter_duration = (
+            int(self._cfg("TWITTER_DURATION", 0) or 0) or self.video_duration_maximum
+        )
+        self.twitter_display_info = bool(self._cfg("TWITTER_DISPLAY_INFO", True))
+        self.twitter_desc_len_limit = self._int_cfg("TWITTER_DESC_LEN_LIMIT", 0)
 
         # 微信视频号（走腾讯元宝接口，只需元宝 Web 端 Cookie）
         self.wxchannel_cookie = str(self._cfg("WXCHANNEL_COOKIE", "") or "")
@@ -333,6 +345,7 @@ class RPlugin(Star):
             "网易云音乐",
             "小宇宙",
             "腾讯元宝",
+            "Twitter/X",
             "AI 总结",
         ]
 
@@ -439,6 +452,11 @@ class RPlugin(Star):
             cleanup_abogus()
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[R插件] 释放 JS 上下文失败：{exc}")
+        # Twitter/X 缓存的 httpx 客户端
+        try:
+            await twitter_mod.shutdown()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[R插件][Twitter/X] 关闭客户端失败：{exc}")
         logger.info("[R插件] 已卸载")
 
     # ------------------------------------------------------------ 抖音
@@ -478,6 +496,32 @@ class RPlugin(Star):
             display_info=self.youtube_display_info,
             desc_len_limit=self.youtube_desc_len_limit,
             max_resolution=self.youtube_max_resolution,
+        ):
+            yield result
+
+    # ------------------------------------------------------------ Twitter / X
+
+    @filter.regex(TWITTER_ROUTE_REGEX)
+    async def twitter(self, event: AstrMessageEvent) -> AsyncGenerator[Any, None]:
+        if not self._enabled("twitter"):
+            return
+        try:
+            if str(event.get_self_id()) == str(event.get_sender_id()):
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        async for result in process_twitter_url(
+            event,
+            whitelist=self.twitter_whitelist,
+            cookie=self.twitter_cookie,
+            proxy=proxy_for("twitter") or proxy_for("x"),
+            identify_prefix=self.identify_prefix,
+            video_duration_maximum=self.twitter_duration,
+            video_size_limit_mb=self.video_size_limit_mb,
+            image_batch_threshold=self.image_batch_threshold,
+            image_use_forward=self.image_use_forward,
+            display_info=self.twitter_display_info,
+            desc_len_limit=self.twitter_desc_len_limit,
         ):
             yield result
 

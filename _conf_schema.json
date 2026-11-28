@@ -88,9 +88,10 @@
     "description": "【代理】走代理的平台",
     "type": "list",
     "default": [
-      "youtube"
+      "youtube",
+      "twitter"
     ],
-    "hint": "按平台英文名填：youtube / douyin / bilibili / weibo / xhs …；留空表示所有平台都走代理"
+    "hint": "按平台英文名填：youtube / twitter / douyin / bilibili / weibo / xhs …；留空表示所有平台都走代理"
   },
   "CARD_PARSE_ENABLED": {
     "description": "【全局】解析 QQ 小程序/分享卡片",
@@ -117,7 +118,7 @@
     "description": "【全局】禁用的解析平台",
     "type": "list",
     "default": [],
-    "hint": "可选：douyin / bilibili / kuaishou / weibo / acfun / xhs / miyoushe / xiaoheihe / weishi / youtube / wxchannel / netease / xiaoyuzhou / summary（也可写中文名）"
+    "hint": "可选：douyin / bilibili / kuaishou / weibo / acfun / xhs / miyoushe / xiaoheihe / weishi / youtube / twitter / wxchannel / netease / xiaoyuzhou / summary（也可写中文名）"
   },
   "GENERAL_PARSE_APIS": {
     "description": "【全局】通用第三方解析接口",
@@ -288,6 +289,38 @@
     "type": "string",
     "default": "",
     "hint": "可选。填 Netscape 格式 cookies.txt 的绝对路径，能解决「Sign in to confirm you're not a bot」和高画质限制。用浏览器插件（Get cookies.txt）导出 youtube.com 的 Cookie 即可"
+  },
+  "TWITTER_WHITELIST": {
+    "description": "【Twitter/X】QQ 白名单（仅限 OneBot / QQ官方）",
+    "type": "list",
+    "default": [],
+    "hint": "仅限制 OneBot（填发送者 QQ 号）和 QQ 官方（填发送者 openid），留空则 QQ 侧默认全部不解析且静默跳过；Telegram 及其他平台不受此限制",
+    "obvious_hint": true
+  },
+  "TWITTER_COOKIE": {
+    "description": "【Twitter/X】Cookie / auth_token（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "公开推文可留空（游客模式即可解析）；敏感内容、锁推或触发限流时填入浏览器 x.com Cookie（含 auth_token 和 ct0）或单个 auth_token 值",
+    "obvious_hint": true
+  },
+  "TWITTER_DURATION": {
+    "description": "【Twitter/X】独立时长上限（秒）",
+    "type": "int",
+    "default": 0,
+    "hint": "0 = 沿用全局 VIDEO_DURATION_MAXIMUM；超时只发推文正文和图片"
+  },
+  "TWITTER_DISPLAY_INFO": {
+    "description": "【Twitter/X】显示互动数据",
+    "type": "bool",
+    "default": true,
+    "hint": "浏览量 / 点赞 / 转发 / 回复 / 书签"
+  },
+  "TWITTER_DESC_LEN_LIMIT": {
+    "description": "【Twitter/X】正文截断长度",
+    "type": "int",
+    "default": 0,
+    "hint": "0 = 不限制（长推文或 X Article 过长时可填 300~500）"
   },
   "WXCHANNEL_COOKIE": {
     "description": "【微信视频号】腾讯元宝 Cookie",
