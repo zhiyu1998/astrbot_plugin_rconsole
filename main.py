@@ -53,7 +53,7 @@ from .core.xiaoyuzhou import (
 )
 
 PLUGIN_NAME = "astrbot_plugin_rconsole"
-VERSION = "1.2.19"
+VERSION = "1.2.20"
 PLATFORM_ALIASES = {
     "douyin": "抖音",
     "bilibili": "哔哩哔哩",
@@ -101,7 +101,7 @@ BILIBILI_ROUTE_REGEX = (
     "RrOrange",
     "R插件迁移版：抖音/B站/快手/微博/AcFun/小红书/米游社/小黑盒/微视/YouTube/微信视频号 "
     "链接解析 + AI 总结（已适配 Telegram / QQ 官方机器人发送）",
-    "1.2.19",
+    "1.2.20",
 )
 class RPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
