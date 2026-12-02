@@ -3,6 +3,7 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 from urllib.parse import urlparse, parse_qs
 
@@ -19,6 +20,8 @@ from bilibili_api.video import VideoDownloadURLDataDetecter
 from .common import (
     build_temp_path,
     cache_dir,
+    clip_merge_video_audio,
+    clip_stream_url_to_mp4,
     convert_flv_to_mp4,
     cover_text_result,
     delete_boring_characters,
@@ -217,9 +220,9 @@ def _resolution_priority(label: str) -> str:
     return ", ".join(BILI_RESOLUTION_ORDER)
 
 
-def _pick_streams(play_data: dict, resolution_label: str, video_codec: str):
+def _pick_stream_dicts(play_data: dict, resolution_label: str, video_codec: str):
     """
-    自己从 playurl 的 dash 里挑流，实现画质选择。
+    自己从 playurl 的 dash 里挑流，实现画质选择，返回 (video_dict, audio_dict)。
 
     bilibili_api 的 get_download_url 固定按 qn=127 请求（返回全部分P画质），
     但 VideoDownloadURLDataDetecter.detect_best_streams() 永远选最高，
@@ -249,15 +252,231 @@ def _pick_streams(play_data: dict, resolution_label: str, video_codec: str):
         if same_codec:
             pool = same_codec
 
-    video = max(pool, key=lambda s: s.get("bandwidth") or 0)
-    audio = max(audios, key=lambda s: s.get("bandwidth") or 0) if audios else None
+    video_stream = max(pool, key=lambda s: s.get("bandwidth") or 0)
+    audio_stream = max(audios, key=lambda s: s.get("bandwidth") or 0) if audios else None
     logger.info(
-        f"[R插件][B站] 选中画质 qn={video.get('id')} codec={video.get('codecid')} "
-        f"带宽={video.get('bandwidth')}（目标={resolution_label}）"
+        f"[R插件][B站] 选中画质 qn={video_stream.get('id')} codec={video_stream.get('codecid')} "
+        f"带宽={video_stream.get('bandwidth')}（目标={resolution_label}）"
     )
-    v_url = video.get("baseUrl") or video.get("base_url")
-    a_url = (audio.get("baseUrl") or audio.get("base_url")) if audio else None
+    return video_stream, audio_stream
+
+
+def _pick_streams(play_data: dict, resolution_label: str, video_codec: str):
+    """兼容接口：返回 (video_url, audio_url)"""
+    video_stream, audio_stream = _pick_stream_dicts(play_data, resolution_label, video_codec)
+    if not video_stream:
+        return None, None
+    v_url = video_stream.get("baseUrl") or video_stream.get("base_url")
+    a_url = (audio_stream.get("baseUrl") or audio_stream.get("base_url")) if audio_stream else None
     return v_url, a_url
+
+
+# ==================== 超时长前 N 分钟预览（DASH SegmentBase + sidx） ====================
+
+
+def _stream_candidate_urls(stream: dict) -> list[str]:
+    """提取流的主地址与备用 CDN 地址列表（保序去重）"""
+    urls = []
+    for key in ("baseUrl", "base_url"):
+        val = stream.get(key)
+        if isinstance(val, str) and val and val not in urls:
+            urls.append(val)
+    for key in ("backupUrl", "backup_url"):
+        items = stream.get(key)
+        if isinstance(items, list):
+            for val in items:
+                if isinstance(val, str) and val and val not in urls:
+                    urls.append(val)
+    return urls
+
+
+def _parse_byte_range(text: str) -> tuple[int, int] | None:
+    """解析 'start-end' 字节区间"""
+    if not text or "-" not in str(text):
+        return None
+    try:
+        a, b = str(text).strip().split("-", 1)
+        start, end = int(a), int(b)
+        if start < 0 or end < start:
+            return None
+        return start, end
+    except (ValueError, TypeError):
+        return None
+
+
+def _parse_sidx(buf: bytes) -> dict | None:
+    """从 fMP4 头部/索引字节中解析 ISO BMFF sidx box"""
+    offset = 0
+    total = len(buf)
+    while offset + 8 <= total:
+        size, box_type = struct.unpack(">I4s", buf[offset : offset + 8])
+        hdr_len = 8
+        if size == 1:
+            if offset + 16 > total:
+                return None
+            size = struct.unpack(">Q", buf[offset + 8 : offset + 16])[0]
+            hdr_len = 16
+        elif size == 0:
+            size = total - offset
+        if size < hdr_len or offset + size > total:
+            return None
+        if box_type == b"sidx":
+            pos = offset + hdr_len
+            if pos + 12 > offset + size:
+                return None
+            version = buf[pos]
+            pos += 4  # version + flags
+            _ref_id, timescale = struct.unpack(">II", buf[pos : pos + 8])
+            pos += 8
+            if not timescale:
+                return None
+            if version == 0:
+                if pos + 8 > offset + size:
+                    return None
+                _ept, first_offset = struct.unpack(">II", buf[pos : pos + 8])
+                pos += 8
+            else:
+                if pos + 16 > offset + size:
+                    return None
+                _ept, first_offset = struct.unpack(">QQ", buf[pos : pos + 16])
+                pos += 16
+            if pos + 4 > offset + size:
+                return None
+            _reserved, ref_count = struct.unpack(">HH", buf[pos : pos + 4])
+            pos += 4
+            if pos + ref_count * 12 > offset + size or ref_count <= 0:
+                return None
+            entries = []
+            for _ in range(ref_count):
+                w1, sub_dur, _w3 = struct.unpack(">III", buf[pos : pos + 12])
+                pos += 12
+                if (w1 >> 31) & 1:
+                    # 嵌套 sub-sidx 不支持
+                    return None
+                ref_size = w1 & 0x7FFFFFFF
+                entries.append((ref_size, sub_dur / timescale))
+            return {"timescale": timescale, "first_offset": first_offset, "entries": entries}
+        offset += size
+    return None
+
+
+async def _fetch_range_bytes(client: httpx.AsyncClient, url: str, start: int, end: int) -> bytes:
+    """拉取指定 Range 字节；若服务端未返回 206 Partial Content 则立即中止，防止拉下全片"""
+    expected = end - start + 1
+    headers = {**BILIBILI_HEADER, "Range": f"bytes={start}-{end}"}
+    async with client.stream("GET", url, headers=headers) as resp:
+        if resp.status_code != 206:
+            raise RuntimeError(f"HTTP {resp.status_code}（服务端未响应 Range 分片）")
+        chunks = []
+        got = 0
+        async for chunk in resp.aiter_bytes(65536):
+            chunks.append(chunk)
+            got += len(chunk)
+            if got > expected:
+                break
+    data = b"".join(chunks)
+    if len(data) != expected:
+        raise RuntimeError(f"Range 长度异常 {len(data)}/{expected}")
+    return data
+
+
+async def _download_dash_preview_stream(
+    stream: dict,
+    out_path: str,
+    preview_seconds: int,
+    retries: int = 2,
+) -> str:
+    """按 SegmentBase + sidx 仅拉取前 preview_seconds 秒所需的 fMP4 分片"""
+    sb = stream.get("SegmentBase") or stream.get("segment_base") or {}
+    init_range = _parse_byte_range(sb.get("Initialization") or sb.get("initialization") or "")
+    index_range = _parse_byte_range(sb.get("indexRange") or sb.get("index_range") or "")
+    if not init_range or not index_range:
+        raise RuntimeError("DASH 流缺少 SegmentBase 索引信息")
+
+    urls = _stream_candidate_urls(stream)
+    if not urls:
+        raise RuntimeError("DASH 流缺少下载地址")
+
+    init_start, init_end = init_range
+    index_start, index_end = index_range
+    contiguous = init_start == 0 and index_start == init_end + 1
+    # 给 1s 余量确保 ffmpeg -t <preview_seconds> 能截足关键帧和完整时长
+    target_seconds = max(1.0, float(preview_seconds)) + 1.0
+    last_error = None
+
+    async with httpx.AsyncClient(
+        transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0"),
+        timeout=BILI_DOWNLOAD_TIMEOUT,
+    ) as client:
+        for url in urls:
+            for attempt in range(1, retries + 1):
+                try:
+                    if contiguous:
+                        header_bytes = await _fetch_range_bytes(client, url, 0, index_end)
+                        sidx_source = header_bytes
+                    else:
+                        init_bytes = await _fetch_range_bytes(client, url, init_start, init_end)
+                        index_bytes = await _fetch_range_bytes(client, url, index_start, index_end)
+                        header_bytes = init_bytes + index_bytes
+                        sidx_source = index_bytes
+
+                    parsed = _parse_sidx(sidx_source)
+                    if not parsed:
+                        raise RuntimeError("解析 sidx 分片索引失败")
+
+                    cum_dur = 0.0
+                    cum_bytes = 0
+                    seg_count = 0
+                    for seg_size, seg_dur in parsed["entries"]:
+                        cum_dur += seg_dur
+                        cum_bytes += seg_size
+                        seg_count += 1
+                        if cum_dur >= target_seconds:
+                            break
+                    if cum_bytes <= 0:
+                        raise RuntimeError("sidx 未包含有效分片")
+
+                    fetch_start = index_end + 1
+                    fetch_end = index_end + parsed["first_offset"] + cum_bytes
+                    expected_body = fetch_end - fetch_start + 1
+                    range_hdr = {**BILIBILI_HEADER, "Range": f"bytes={fetch_start}-{fetch_end}"}
+
+                    async with client.stream("GET", url, headers=range_hdr) as resp:
+                        if resp.status_code != 206:
+                            raise RuntimeError(f"HTTP {resp.status_code}（分片未返回 206）")
+                        received = 0
+                        async with aiofiles.open(out_path, "wb") as fp:
+                            await fp.write(header_bytes)
+                            async for chunk in resp.aiter_bytes(262144):
+                                if not chunk:
+                                    continue
+                                remain = expected_body - received
+                                if remain <= 0:
+                                    break
+                                if len(chunk) > remain:
+                                    chunk = chunk[:remain]
+                                await fp.write(chunk)
+                                received += len(chunk)
+                                if received >= expected_body:
+                                    break
+                    if received < expected_body:
+                        raise RuntimeError(f"分片下载不完整 {received}/{expected_body}")
+
+                    logger.debug(
+                        f"[R插件][B站预览] sidx 分片 {seg_count}/{len(parsed['entries'])} "
+                        f"({cum_dur:.1f}s, {(len(header_bytes) + received) / 1024 / 1024:.2f}MB)"
+                    )
+                    return out_path
+                except Exception as exc:  # noqa: BLE001
+                    last_error = exc
+                    delete_file(out_path)
+                    logger.warning(
+                        f"[R插件][B站预览] 分片拉取失败（第 {attempt}/{retries} 次）: {exc}"
+                    )
+                    if attempt < retries:
+                        await asyncio.sleep(1 * attempt)
+
+    raise RuntimeError(f"B站预览分片拉取失败: {last_error}")
 
 
 def _resolve_bbdown(configured: str) -> str:
@@ -764,6 +983,7 @@ async def process_bilibili_url(
     identify_prefix: str = "识别：",
     live_duration: int = 10,
     live_compat: bool = True,
+    preview_minutes: int = 1,
 ):
     """
     核心代码：处理B站链接
@@ -1001,88 +1221,157 @@ async def process_bilibili_url(
             prefix_comps.append(cover_comp)
 
     info_text = "\n".join(info_lines)
+    is_preview = False
+    preview_seconds = 0
     if video_duration <= video_duration_maximum:
         yield event.chain_result(prefix_comps + [Comp.Plain(info_text)])
     else:
-        yield event.chain_result(
-            prefix_comps
-            + [Comp.Plain(f"{info_text}{limit_notice(video_duration, video_duration_maximum)}")]
-        )
-        # 超时长不下载：省带宽，也避免把大文件塞进消息通道
-        return
+        notice = limit_notice(video_duration, video_duration_maximum)
+        if preview_minutes and preview_minutes > 0:
+            is_preview = True
+            preview_seconds = int(preview_minutes) * 60
+            if video_duration:
+                preview_seconds = min(preview_seconds, int(video_duration))
+            yield event.chain_result(
+                prefix_comps
+                + [Comp.Plain(f"{info_text}{notice}\n已为您截取前 {preview_minutes} 分钟作为预览：")]
+            )
+        else:
+            yield event.chain_result(prefix_comps + [Comp.Plain(f"{info_text}{notice}")])
+            # 超时长不下载：省带宽，也避免把大文件塞进消息通道
+            return
 
-    # ==================== 下载：BBDown 优先，其次原生 ====================
+    # ==================== 下载：预览截取 / BBDown / 原生 ====================
     download_root = cache_dir("bilibili_cache")
     os.makedirs(download_root, exist_ok=True)
-    merged = os.path.join(download_root, f"{video_id}.mp4")
+    merged = (
+        os.path.join(download_root, f"{video_id}_p{page_num}_preview_{preview_minutes}m.mp4")
+        if is_preview
+        else os.path.join(download_root, f"{video_id}.mp4")
+    )
     sessdata = getattr(credential, "sessdata", "") or ""
     source = ""
 
-    if use_bbdown:
-        bbdown_bin = _resolve_bbdown(bbdown_path)
-        if not bbdown_bin:
-            yield event.plain_result(
-                "开启 BBDown 但没找到可执行文件，已回退默认下载方式（可在配置 BBDOWN_PATH 里指定绝对路径）"
-            )
-        else:
-            try:
-                merged = await run_bbdown(
-                    bbdown_bin,
-                    f"https://www.bilibili.com/video/{video_id}",
-                    page_num + 1,
-                    download_root,
-                    video_id,
-                    resolution=resolution,
-                    video_codec=video_codec,
-                    sessdata=sessdata,
-                    cdn=cdn,
-                    use_aria2=bbdown_aria2c,
-                )
-                source = "BBDown"
-            except Exception as exc:  # noqa: BLE001
-                logger.error(f"[R插件][B站] BBDown 下载失败: {exc}")
-                yield event.plain_result(f"BBDown 下载失败，回退默认下载方式：{exc}")
-
-    if not source:
+    if is_preview:
+        tmp_video = os.path.join(download_root, f"{video_id}_p{page_num}_preview-video.m4s")
+        tmp_audio = os.path.join(download_root, f"{video_id}_p{page_num}_preview-audio.m4s")
         try:
             download_url_data = await v.get_download_url(page_index=page_num)
-            video_url, audio_url = _pick_streams(download_url_data, resolution, video_codec)
-            if not video_url:
-                streams = VideoDownloadURLDataDetecter(download_url_data).detect_best_streams()
-                video_url = streams[0].url
-                audio_url = streams[1].url if len(streams) > 1 else None
-        except Exception as exc:  # noqa: BLE001
-            yield event.plain_result(f"B站获取下载地址失败：{exc}")
-            return
-
-        tmp_video = os.path.join(download_root, f"{video_id}-video.m4s")
-        tmp_audio = os.path.join(download_root, f"{video_id}-audio.m4s")
-        try:
-            if audio_url:
-                await asyncio.gather(
-                    download_b_file(video_url, tmp_video, logger.debug),
-                    download_b_file(audio_url, tmp_audio, logger.debug),
+            v_stream, a_stream = _pick_stream_dicts(download_url_data, resolution, video_codec)
+            if v_stream:
+                if a_stream:
+                    await asyncio.gather(
+                        _download_dash_preview_stream(v_stream, tmp_video, preview_seconds),
+                        _download_dash_preview_stream(a_stream, tmp_audio, preview_seconds),
+                    )
+                else:
+                    await _download_dash_preview_stream(v_stream, tmp_video, preview_seconds)
+                muxed = await clip_merge_video_audio(
+                    tmp_video,
+                    tmp_audio if a_stream else None,
+                    merged,
+                    preview_seconds,
                 )
-                await merge_file_to_mp4(tmp_video, tmp_audio, merged)
+                if not muxed:
+                    raise RuntimeError("ffmpeg 合并预览片段失败")
+                source = f"预览截取({preview_minutes}分钟)"
             else:
-                await download_b_file(video_url, merged, logger.debug)
+                streams = VideoDownloadURLDataDetecter(download_url_data).detect_best_streams()
+                fallback_url = streams[0].url if streams else ""
+                if not fallback_url:
+                    raise RuntimeError("未找到可用的视频流")
+                muxed = await clip_stream_url_to_mp4(
+                    fallback_url,
+                    merged,
+                    preview_seconds,
+                    headers=BILIBILI_HEADER,
+                )
+                if not muxed:
+                    raise RuntimeError("直链视频不支持分段预览截取")
+                source = f"预览截取-直链({preview_minutes}分钟)"
         except Exception as exc:  # noqa: BLE001
-            logger.error(f"[R插件][B站] 下载或合并失败: {exc}")
-            yield event.plain_result(strip_route_links(f"B站视频下载失败：{exc}"))
+            logger.error(f"[R插件][B站] 预览截取失败: {exc}")
+            delete_file(merged)
+            yield event.plain_result(strip_route_links(f"B站预览视频截取失败：{exc}"))
             return
         finally:
             remove_files([tmp_video, tmp_audio])
-        source = "原生"
+    else:
+        if use_bbdown:
+            bbdown_bin = _resolve_bbdown(bbdown_path)
+            if not bbdown_bin:
+                yield event.plain_result(
+                    "开启 BBDown 但没找到可执行文件，已回退默认下载方式（可在配置 BBDOWN_PATH 里指定绝对路径）"
+                )
+            else:
+                try:
+                    merged = await run_bbdown(
+                        bbdown_bin,
+                        f"https://www.bilibili.com/video/{video_id}",
+                        page_num + 1,
+                        download_root,
+                        video_id,
+                        resolution=resolution,
+                        video_codec=video_codec,
+                        sessdata=sessdata,
+                        cdn=cdn,
+                        use_aria2=bbdown_aria2c,
+                    )
+                    source = "BBDown"
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(f"[R插件][B站] BBDown 下载失败: {exc}")
+                    yield event.plain_result(f"BBDown 下载失败，回退默认下载方式：{exc}")
+
+        if not source:
+            try:
+                download_url_data = await v.get_download_url(page_index=page_num)
+                video_url, audio_url = _pick_streams(download_url_data, resolution, video_codec)
+                if not video_url:
+                    streams = VideoDownloadURLDataDetecter(download_url_data).detect_best_streams()
+                    video_url = streams[0].url
+                    audio_url = streams[1].url if len(streams) > 1 else None
+            except Exception as exc:  # noqa: BLE001
+                yield event.plain_result(f"B站获取下载地址失败：{exc}")
+                return
+
+            tmp_video = os.path.join(download_root, f"{video_id}-video.m4s")
+            tmp_audio = os.path.join(download_root, f"{video_id}-audio.m4s")
+            try:
+                if audio_url:
+                    await asyncio.gather(
+                        download_b_file(video_url, tmp_video, logger.debug),
+                        download_b_file(audio_url, tmp_audio, logger.debug),
+                    )
+                    await merge_file_to_mp4(tmp_video, tmp_audio, merged)
+                else:
+                    await download_b_file(video_url, merged, logger.debug)
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"[R插件][B站] 下载或合并失败: {exc}")
+                yield event.plain_result(strip_route_links(f"B站视频下载失败：{exc}"))
+                return
+            finally:
+                remove_files([tmp_video, tmp_audio])
+            source = "原生"
 
     # 发送：NapCat 在容器里看不到宿主机路径，file:// 会 ENOENT，这里转 base64
     logger.info(f"[R插件][B站] 下载方式：{source}，文件：{merged}")
-    components = await video_components(merged, f"{video_id}.mp4", video_size_limit_mb, event=event)
+    send_name = f"{video_id}_preview.mp4" if is_preview else f"{video_id}.mp4"
+    components = await video_components(
+        merged,
+        send_name,
+        video_size_limit_mb,
+        event=event,
+        ignore_size_limit=is_preview,
+    )
     if components:
         yield event.chain_result(components)
     else:
-        yield event.plain_result(
-            f"视频已下载但无法发送：可能超过大小上限 {effective_video_limit_mb(event, video_size_limit_mb)}MB，或读取失败。"
-        )
+        if is_preview:
+            yield event.plain_result("预览视频已截取但无法发送：可能超过平台硬限或读取失败。")
+        else:
+            yield event.plain_result(
+                f"视频已下载但无法发送：可能超过大小上限 {effective_video_limit_mb(event, video_size_limit_mb)}MB，或读取失败。"
+            )
     release_video(merged)
 
     # AI 总结

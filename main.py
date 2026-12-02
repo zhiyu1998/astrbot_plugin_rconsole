@@ -161,6 +161,14 @@ class RPlugin(Star):
 
         # 平台独立时长上限：0 / 未填 → 沿用全局 VIDEO_DURATION_MAXIMUM
         self.bili_duration = int(self._cfg("BILI_DURATION", 0) or 0) or self.video_duration_maximum
+        raw_preview = self._cfg("BILI_PREVIEW_MINUTES", 1)
+        if raw_preview is None or raw_preview == "":
+            self.bili_preview_minutes = 1
+        else:
+            try:
+                self.bili_preview_minutes = max(0, int(raw_preview))
+            except (TypeError, ValueError):
+                self.bili_preview_minutes = 1
         self.douyin_duration = (
             int(self._cfg("DOUYIN_DURATION", 0) or 0) or self.video_duration_maximum
         )
@@ -570,6 +578,7 @@ class RPlugin(Star):
             identify_prefix=self.identify_prefix,
             live_duration=self.bili_live_duration,
             live_compat=self.bili_live_compat,
+            preview_minutes=self.bili_preview_minutes,
         ):
             yield result
 

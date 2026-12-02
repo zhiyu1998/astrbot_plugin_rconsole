@@ -139,6 +139,13 @@
     "default": 0,
     "hint": "0 = 沿用全局 VIDEO_DURATION_MAXIMUM；超时长只发信息不下载"
   },
+  "BILI_PREVIEW_MINUTES": {
+    "description": "【哔哩哔哩】超时长预览时长（分钟）",
+    "type": "int",
+    "default": 1,
+    "hint": "视频超过最大时长时，仅拉取前 N 分钟分片合成预览发送（不下载完整视频）。填 0 关闭预览、超时只发文字提示；预览视频暂不受 VIDEO_SIZE_LIMIT_MB 限制",
+    "obvious_hint": true
+  },
   "BILI_DISPLAY_COVER": {
     "description": "【哔哩哔哩】显示封面",
     "type": "bool",
