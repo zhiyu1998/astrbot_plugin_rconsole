@@ -172,6 +172,14 @@ class RPlugin(Star):
         self.douyin_duration = (
             int(self._cfg("DOUYIN_DURATION", 0) or 0) or self.video_duration_maximum
         )
+        raw_dy_preview = self._cfg("DOUYIN_PREVIEW_MINUTES", 1)
+        if raw_dy_preview is None or raw_dy_preview == "":
+            self.douyin_preview_minutes = 1
+        else:
+            try:
+                self.douyin_preview_minutes = max(0, int(raw_dy_preview))
+            except (TypeError, ValueError):
+                self.douyin_preview_minutes = 1
 
         # 哔哩哔哩展示开关
         self.bili_display_cover = bool(self._cfg("BILI_DISPLAY_COVER", True))
@@ -486,6 +494,7 @@ class RPlugin(Star):
             video_resolution=self.douyin_resolution,
             stream_duration=self.douyin_live_duration,
             stream_compat=self.douyin_live_compat,
+            preview_minutes=self.douyin_preview_minutes,
         ):
             yield result
 

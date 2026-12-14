@@ -366,6 +366,13 @@
     "default": 0,
     "hint": "0 = 沿用全局 VIDEO_DURATION_MAXIMUM"
   },
+  "DOUYIN_PREVIEW_MINUTES": {
+    "description": "【抖音】超时长预览时长（分钟）",
+    "type": "int",
+    "default": 1,
+    "hint": "视频超过最大时长时，仅截取前 N 分钟作为预览发送（不下载完整视频）。填 0 关闭预览、超时只发文字提示；预览视频暂不受 VIDEO_SIZE_LIMIT_MB 限制",
+    "obvious_hint": true
+  },
   "DOUYIN_DISPLAY_COVER": {
     "description": "【抖音】显示封面",
     "type": "bool",

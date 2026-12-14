@@ -14,6 +14,7 @@ import datetime
 import json
 import os
 import re
+import struct
 import threading
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
@@ -42,6 +43,7 @@ from ..constants.douyin import (
 )
 from .common import (
     build_temp_path,
+    clip_stream_url_to_mp4,
     convert_flv_to_mp4,
     cover_text_result,
     delete_file,
@@ -188,16 +190,20 @@ def _toutiao_url(uri: str, ratio: str) -> str:
     return url.replace("ratio=1080p", f"ratio={ratio}")
 
 
-def _pick_from_bit_rates(video: Dict[str, Any], target_height: int) -> Optional[str]:
-    """接口给了 bit_rate 多档时，按高度挑不高于目标的最高码率那档"""
-    best: Optional[Tuple[int, int, str]] = None
+def _pick_urls_from_bit_rates(video: Dict[str, Any], target_height: int) -> List[str]:
+    """接口给了 bit_rate 多档时，按高度挑不高于目标的最高码率那档（返回去重后的备用 URL 列表）"""
+    best: Optional[Tuple[Tuple[int, int], int, List[str]]] = None
     for rate in video.get("bit_rate") or []:
         if not isinstance(rate, dict):
             continue
         addr = rate.get("play_addr") or {}
         if not isinstance(addr, dict):
             continue
-        urls = [u for u in addr.get("url_list") or [] if u and _looks_like_media(u)]
+        urls = [
+            u.replace("playwm", "play")
+            for u in addr.get("url_list") or []
+            if u and _looks_like_media(u)
+        ]
         if not urls:
             continue
         try:
@@ -212,12 +218,18 @@ def _pick_from_bit_rates(video: Dict[str, Any], target_height: int) -> Optional[
             bit_rate = 0
         score = (height, bit_rate)
         if best is None or score > best[0]:
-            best = (score, bit_rate, urls[0].replace("playwm", "play"))
-    return best[2] if best else None
+            best = (score, bit_rate, list(dict.fromkeys(urls)))
+    return best[2] if best else []
 
 
-def _pick_video_url(video: Dict[str, Any], resolution: str = "1080P") -> Optional[str]:
-    """按分辨率档位挑播放直链
+def _pick_from_bit_rates(video: Dict[str, Any], target_height: int) -> Optional[str]:
+    """接口给了 bit_rate 多档时，按高度挑不高于目标的最高码率那档"""
+    urls = _pick_urls_from_bit_rates(video, target_height)
+    return urls[0] if urls else None
+
+
+def _pick_video_urls(video: Dict[str, Any], resolution: str = "1080P") -> List[str]:
+    """按分辨率档位收集候选播放直链（主链 + 备用 CDN 去重保序）
 
     优先级：
     1. bit_rate 多档列表（web 接口会给，带 height/bit_rate，最准）
@@ -225,13 +237,14 @@ def _pick_video_url(video: Dict[str, Any], resolution: str = "1080P") -> Optiona
     3. play_addr.url_list 直链（服务端默认档，通常 720p）
     """
     if not isinstance(video, dict):
-        return None
+        return []
     ratio = _ratio_for(resolution)
     target_height = _target_height(resolution)
 
-    from_rates = _pick_from_bit_rates(video, target_height)
-    if from_rates:
-        return from_rates
+    candidates: List[str] = []
+    for url in _pick_urls_from_bit_rates(video, target_height):
+        if url not in candidates:
+            candidates.append(url)
 
     for key in ("play_addr", "play_addr_h264", "play_addr_265", "download_addr"):
         addr = video.get(key) or {}
@@ -240,10 +253,100 @@ def _pick_video_url(video: Dict[str, Any], resolution: str = "1080P") -> Optiona
         uri = addr.get("uri")
         # uri 正常是 video_id（v0d00fg10000...），但偶尔会给背景音乐直链，那种不能当 video_id 用
         if isinstance(uri, str) and uri and not uri.startswith("http"):
-            return _toutiao_url(uri, ratio)
+            toutiao = _toutiao_url(uri, ratio)
+            if toutiao not in candidates:
+                candidates.append(toutiao)
         for url in addr.get("url_list") or []:
             if url and _looks_like_media(url):
-                return url.replace("playwm", "play")
+                clean = url.replace("playwm", "play")
+                if clean not in candidates:
+                    candidates.append(clean)
+    return candidates
+
+
+def _pick_video_url(video: Dict[str, Any], resolution: str = "1080P") -> Optional[str]:
+    """按分辨率档位挑播放直链"""
+    urls = _pick_video_urls(video, resolution)
+    return urls[0] if urls else None
+
+
+def _has_leading_moov(head: bytes) -> bool:
+    """检查 MP4 开头字节中 moov 索引盒是否位于 mdat 之前（即支持流式从头截取）"""
+    offset = 0
+    total = len(head)
+    while offset + 8 <= total:
+        size, box_type = struct.unpack(">I4s", head[offset : offset + 8])
+        hdr_len = 8
+        if size == 1:
+            if offset + 16 > total:
+                return False
+            size = struct.unpack(">Q", head[offset + 8 : offset + 16])[0]
+            hdr_len = 16
+        elif size == 0:
+            return False
+        if box_type == b"moov":
+            return True
+        if box_type == b"mdat":
+            return False
+        if size < hdr_len:
+            return False
+        offset += size
+    return False
+
+
+async def _probe_preview_url(url: str, headers: Dict[str, str]) -> Optional[str]:
+    """轻量探测候选直链是否可用且支持分段预览，返回跳转后的最终 CDN URL"""
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
+            async with client.stream(
+                "GET", url, headers={**headers, "Range": "bytes=0-65535"}
+            ) as resp:
+                if resp.status_code >= 400:
+                    return None
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if ctype.startswith(("text/", "application/json")):
+                    return None
+                chunks: List[bytes] = []
+                got = 0
+                async for chunk in resp.aiter_bytes(16384):
+                    if not chunk:
+                        continue
+                    chunks.append(chunk)
+                    got += len(chunk)
+                    if got >= 65536:
+                        break
+                head = b"".join(chunks)[:65536]
+                if resp.status_code != 206 and not _has_leading_moov(head):
+                    logger.debug(
+                        f"[R插件][抖音预览] 跳过非 Range 且 moov 不在头部的节点: status={resp.status_code}"
+                    )
+                    return None
+                return str(resp.url)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"[R插件][抖音预览] 探测直链失败: {exc}")
+        return None
+
+
+async def _clip_douyin_preview(
+    urls: List[str], out_path: str, preview_seconds: int
+) -> Optional[str]:
+    """依次探测备用直链并用 ffmpeg -t 无损截取前 preview_seconds 秒"""
+    headers = {"User-Agent": DOUYIN_HEADER["User-Agent"], "Referer": "https://www.douyin.com/"}
+    timeout = max(60, int(preview_seconds) + 45)
+    for url in urls[:4]:
+        final_url = await _probe_preview_url(url, headers)
+        if not final_url:
+            continue
+        clipped = await clip_stream_url_to_mp4(
+            final_url,
+            out_path,
+            preview_seconds,
+            headers=headers,
+            timeout=timeout,
+        )
+        if clipped:
+            return clipped
+        delete_file(out_path)
     return None
 
 
@@ -938,6 +1041,7 @@ async def process_douyin_url(
     video_resolution: str = "1080P",
     stream_duration: int = 10,
     stream_compat: bool = True,
+    preview_minutes: int = 1,
 ) -> AsyncGenerator[Any, None]:
     """抖音链接解析入口（作品/图集/直播）"""
     msg = get_message_text(event)
@@ -1026,7 +1130,8 @@ async def process_douyin_url(
         return
 
     video = item.get("video") or {}
-    play_url = _pick_video_url(video, video_resolution)
+    play_urls = _pick_video_urls(video, video_resolution)
+    play_url = play_urls[0] if play_urls else None
     if not play_url:
         yield event.plain_result("抖音解析失败：没有拿到视频直链")
         return
@@ -1044,39 +1149,74 @@ async def process_douyin_url(
     # 排版对齐原插件：识别：抖音，作者 + 简介（时长只在超限提示里出现）
     header_text = f"{identify_prefix}抖音，{author}\n📝 简介：{desc}"
 
+    is_preview = False
+    preview_seconds = 0
     if video_duration_maximum and duration_s > video_duration_maximum:
-        limit_text = header_text + "\n" + limit_notice_precise(duration_s, video_duration_maximum)
+        notice = limit_notice_precise(duration_s, video_duration_maximum)
+        if preview_minutes and preview_minutes > 0:
+            is_preview = True
+            preview_seconds = min(int(preview_minutes) * 60, duration_s)
+            limit_text = f"{header_text}\n{notice}\n已为您截取前 {preview_minutes} 分钟作为预览："
+            yield await cover_text_result(
+                event,
+                cover if display_cover else "",
+                limit_text,
+                referer="https://www.douyin.com/",
+                prefix="dy_cover",
+            )
+        else:
+            limit_text = f"{header_text}\n{notice}"
+            yield await cover_text_result(
+                event,
+                cover if display_cover else "",
+                limit_text,
+                referer="https://www.douyin.com/",
+                prefix="dy_cover",
+            )
+            return
+    else:
         yield await cover_text_result(
             event,
             cover if display_cover else "",
-            limit_text,
+            header_text,
             referer="https://www.douyin.com/",
             prefix="dy_cover",
         )
-        return
 
-    yield await cover_text_result(
-        event,
-        cover if display_cover else "",
-        header_text,
-        referer="https://www.douyin.com/",
-        prefix="dy_cover",
-    )
+    if is_preview:
+        path = await _clip_douyin_preview(
+            play_urls, build_temp_path("douyin_preview", ".mp4"), preview_seconds
+        )
+        if not path:
+            yield event.plain_result("抖音预览视频截取失败，可能是直链不支持分段读取或已过期")
+            return
+        send_name = "douyin_preview.mp4"
+    else:
+        path = await download_file(
+            play_url,
+            build_temp_path("douyin", ".mp4"),
+            headers={"User-Agent": DOUYIN_HEADER["User-Agent"]},
+            referer="https://www.douyin.com/",
+        )
+        if not path:
+            yield event.plain_result("抖音视频下载失败，可能是链接过期或被限流")
+            return
+        send_name = "douyin.mp4"
 
-    path = await download_file(
-        play_url,
-        build_temp_path("douyin", ".mp4"),
-        headers={"User-Agent": DOUYIN_HEADER["User-Agent"]},
-        referer="https://www.douyin.com/",
+    components = await video_components(
+        path,
+        send_name,
+        video_size_limit_mb,
+        event=event,
+        ignore_size_limit=is_preview,
     )
-    if not path:
-        yield event.plain_result("抖音视频下载失败，可能是链接过期或被限流")
-        return
-    components = await video_components(path, "douyin.mp4", video_size_limit_mb, event=event)
     if components:
         yield event.chain_result(components)
     else:
-        yield event.plain_result(
-            f"视频已下载但超过 {effective_video_limit_mb(event, video_size_limit_mb)}MB 发送上限，已跳过"
-        )
+        if is_preview:
+            yield event.plain_result("预览视频已截取但无法发送：可能超过平台硬限或读取失败。")
+        else:
+            yield event.plain_result(
+                f"视频已下载但超过 {effective_video_limit_mb(event, video_size_limit_mb)}MB 发送上限，已跳过"
+            )
     release_video(path)
