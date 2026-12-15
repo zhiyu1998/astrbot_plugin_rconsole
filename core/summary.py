@@ -15,10 +15,13 @@ AI 总结（迁移自 R 插件 apps/tools.js 的 linkShareSummary）
     * 输出与 Node 版保持一致：识别前缀、统计行、合并转发两节点
 """
 
+import asyncio
+import html as html_lib
 import inspect
 import math
 import re
-from typing import Any, AsyncGenerator, List, Optional, Tuple
+from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
 
 import astrbot.api.message_components as Comp
 from astrbot.api import logger
@@ -26,10 +29,15 @@ from astrbot.api.event import AstrMessageEvent
 
 from .common import (
     _httpx_client,
+    build_temp_path,
+    download_file,
     get_message_text,
+    image_send_results,
     proxy_for,
+    release_file,
     send_forward_message,
     strip_route_links,
+    truncate_str,
 )
 
 # ---------------------------------------------------------------- 识别规则
@@ -132,6 +140,13 @@ COMMON_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
+WX_REFERER = "https://mp.weixin.qq.com/"
+WX_TUWEN_DESC_LEN_LIMIT = 78
+
+
+def is_forced_summary_command(text: str) -> bool:
+    """用户是否显式发了「总结一下」命令（显式命令下即便图文也走 AI 总结）。"""
+    return "总结一下" in (text or "")
 
 
 def detect_summary_target(text: str) -> Optional[Tuple[str, str]]:
@@ -255,16 +270,249 @@ def page_title(raw: str) -> str:
     return _title_from_html(raw)
 
 
-async def fetch_page_text(
+_JS_ESCAPE_RE = re.compile(
+    r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|([nrt'\"\\]))"
+)
+_JS_SIMPLE_ESCAPES = {
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "'": "'",
+    '"': '"',
+    "\\": "\\",
+}
+
+
+def _decode_wx_js_str(raw: str) -> str:
+    """反转义微信 cgiDataNew 中的 JS 字符串字面量与双重 HTML 实体。"""
+    if not raw:
+        return ""
+
+    def _replace(match: re.Match) -> str:
+        if match.group(1):
+            return chr(int(match.group(1), 16))
+        if match.group(2):
+            return chr(int(match.group(2), 16))
+        return _JS_SIMPLE_ESCAPES.get(match.group(3), match.group(0))
+
+    text = _JS_ESCAPE_RE.sub(_replace, raw)
+    text = html_lib.unescape(html_lib.unescape(text))
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _cgi_data_scope(raw: str) -> str:
+    idx = raw.find("window.cgiDataNew")
+    return raw[idx:] if idx != -1 else raw
+
+
+def is_wechat_tuwen(raw: str) -> bool:
+    """判断微信页是否为小绿书图文（item_show_type == 8）；不匹配全局 item_show_type 以防误判推荐流。"""
+    if not raw:
+        return False
+    m = re.search(r"window\.(?:real_)?item_show_type\s*=\s*['\"]?(\d+)", raw)
+    if m:
+        return m.group(1) == "8"
+    m = re.search(r"\breal_item_show_type\s*:\s*['\"]?(\d+)", raw)
+    if m:
+        return m.group(1) == "8"
+    has_share_img = bool(
+        re.search(r"<body[^>]*class=['\"][^'\"]*\bpage_share_img\b", raw, flags=re.I)
+    )
+    has_js_content = bool(
+        re.search(r"<div[^>]*id=['\"]js_content['\"]", raw, flags=re.I)
+    )
+    return has_share_img and not has_js_content
+
+
+def _extract_js_string_field(raw: str, field: str) -> str:
+    scope = _cgi_data_scope(raw)
+    match = re.search(
+        rf"\b{re.escape(field)}\s*:\s*(?:JsDecode\()?'((?:\\.|[^'\\])*)'",
+        scope,
+    )
+    if not match:
+        return ""
+    return _decode_wx_js_str(match.group(1)).strip()
+
+
+def _extract_picture_page_urls(raw: str) -> List[str]:
+    """从 cgiDataNew.picture_page_info_list 提取每张图的首个主图 cdn_url。"""
+    scope = _cgi_data_scope(raw)
+    idx = scope.find("picture_page_info_list:")
+    if idx == -1:
+        return []
+    start = scope.find("[", idx)
+    if start == -1:
+        return []
+
+    depth = 0
+    in_str: Optional[str] = None
+    escaped = False
+    obj_start: Optional[int] = None
+    items: List[str] = []
+    limit = min(len(scope), start + 500_000)
+
+    for pos in range(start, limit):
+        ch = scope[pos]
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if in_str:
+            if ch == in_str:
+                in_str = None
+            continue
+        if ch in ("'", '"'):
+            in_str = ch
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                break
+        elif ch == "{":
+            if depth == 1:
+                obj_start = pos
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 1 and obj_start is not None:
+                items.append(scope[obj_start : pos + 1])
+                obj_start = None
+
+    urls: List[str] = []
+    seen = set()
+    cdn_re = re.compile(r"\bcdn_url\s*:\s*(?:JsDecode\()?'((?:\\.|[^'\\])*)'")
+    for item in items:
+        m = cdn_re.search(item)
+        if not m:
+            continue
+        url = _decode_wx_js_str(m.group(1)).strip()
+        if url.startswith("http://mmbiz.qpic.cn/"):
+            url = "https://" + url[len("http://") :]
+        if url.startswith(("http://", "https://")) and url not in seen:
+            seen.add(url)
+            urls.append(url)
+    return urls
+
+
+def parse_wechat_tuwen(raw: str) -> Dict[str, Any]:
+    """提取微信图文页的标题、配文、作者、属地、发布时间与图片列表。"""
+    scope = _cgi_data_scope(raw)
+    title = _extract_js_string_field(raw, "title") or _title_from_html(raw)
+    desc = _extract_js_string_field(raw, "content_noencode") or _extract_js_string_field(
+        raw, "desc"
+    )
+    if not desc:
+        og_desc = re.search(
+            r"<meta[^>]+property=['\"]og:description['\"][^>]*content=['\"]([^'\"]*)['\"]",
+            raw,
+            flags=re.I,
+        )
+        if not og_desc:
+            og_desc = re.search(
+                r"<meta[^>]+content=['\"]([^'\"]*)['\"][^>]*property=['\"]og:description['\"]",
+                raw,
+                flags=re.I,
+            )
+        if og_desc:
+            desc = _decode_wx_js_str(og_desc.group(1)).strip()
+
+    if not title and desc:
+        title = desc.split("\n", 1)[0][:40]
+    if not title:
+        title = "无标题"
+
+    author = _extract_js_string_field(raw, "nick_name") or _extract_js_string_field(
+        raw, "author"
+    )
+    location = ""
+    ip_match = re.search(r"ip_wording\s*:\s*\{([\s\S]{0,400}?)\}", scope)
+    if ip_match:
+        ip_block = ip_match.group(1)
+        location = _extract_js_string_field(ip_block, "province_name") or _extract_js_string_field(
+            ip_block, "country_name"
+        )
+    create_time = _extract_js_string_field(raw, "create_time")
+    images = _extract_picture_page_urls(raw)
+
+    return {
+        "title": title,
+        "desc": desc,
+        "author": author,
+        "location": location,
+        "create_time": create_time,
+        "images": images,
+    }
+
+
+def build_wechat_tuwen_lines(data: Dict[str, Any], header: str) -> List[str]:
+    """按小红书笔记卡片样式拼装微信图文文案行。"""
+    lines = [header]
+    author = str(data.get("author") or "").strip()
+    if author:
+        lines.append(f"👤 作者：{author}")
+    image_count = len(data.get("images") or [])
+    if image_count:
+        lines.append(f"🖼️ 类型：图文 · {image_count} 张")
+    else:
+        lines.append("📝 类型：图文")
+    location = str(data.get("location") or "").strip()
+    if location:
+        lines.append(f"📍 IP 属地：{location}")
+    create_time = str(data.get("create_time") or "").strip()
+    if create_time:
+        lines.append(f"🕒 发布：{create_time}")
+    return lines
+
+
+def _wx_img_ext(url: str) -> str:
+    fmt = (parse_qs(urlparse(url).query).get("wx_fmt", [""])[0] or "").lower()
+    if fmt == "png":
+        return ".png"
+    if fmt == "gif":
+        return ".gif"
+    if fmt == "webp":
+        return ".webp"
+    return ".jpg"
+
+
+async def _download_wx_images(
+    urls: List[str], *, proxy: Optional[str] = None
+) -> List[str]:
+    if not urls:
+        return []
+    headers = {"User-Agent": COMMON_UA}
+
+    async def _one(index: int, url: str) -> str:
+        path = build_temp_path(f"wx_tuwen_{index}", _wx_img_ext(url))
+        saved = await download_file(
+            url,
+            path,
+            headers=headers,
+            referer=WX_REFERER,
+            timeout=60.0,
+            threads=0,
+            proxy=proxy,
+        )
+        return saved or ""
+
+    results = await asyncio.gather(
+        *[_one(idx, img_url) for idx, img_url in enumerate(urls)],
+        return_exceptions=True,
+    )
+    return [res for res in results if isinstance(res, str) and res]
+
+
+async def fetch_page_html(
     url: str,
     *,
-    max_chars: int = DEFAULT_MAX_CHARS,
     timeout: float = 30.0,
     proxy: Optional[str] = None,
-) -> Tuple[str, str]:
-    """
-    抓网页 → (纯文本, 页面标题)。失败抛异常，由上层转成用户可读提示。
-    """
+) -> str:
+    """抓取网页原始 HTML；状态码异常或格式错误时抛异常。"""
     if not re.match(r"^https?://", url, flags=re.I):
         raise ValueError("链接格式无效，无法抓取网页内容")
 
@@ -277,7 +525,20 @@ async def fetch_page_text(
         resp = await client.get(url, headers=headers)
     if resp.status_code >= 400:
         raise RuntimeError(f"网页返回状态码 {resp.status_code}")
-    raw = resp.text
+    return resp.text
+
+
+async def fetch_page_text(
+    url: str,
+    *,
+    max_chars: int = DEFAULT_MAX_CHARS,
+    timeout: float = 30.0,
+    proxy: Optional[str] = None,
+) -> Tuple[str, str]:
+    """
+    抓网页 → (纯文本, 页面标题)。失败抛异常，由上层转成用户可读提示。
+    """
+    raw = await fetch_page_html(url, timeout=timeout, proxy=proxy)
     content = strip_html_to_text(raw)
     if not content:
         raise RuntimeError("网页正文为空或提取失败")
@@ -394,19 +655,85 @@ async def process_summary_url(
     use_yuanbao: bool = False,
     yuanbao_cookie: str = "",
     yuanbao_model: str = "Hy3",
+    image_use_forward: bool = True,
+    image_batch_threshold: int = 0,
+    desc_len_limit: int = WX_TUWEN_DESC_LEN_LIMIT,
 ) -> AsyncGenerator[Any, None]:
     """
     识别并总结一条链接消息。识别不出来直接 return（不影响其它解析器）。
 
+    对于微信公众号链接（非显式「总结一下」命令），先判定是否为微信图文（小绿书）：
+    * 微信图文：按小红书样式直接发元数据、配文与图片，不走大模型总结
+    * 普通微信文章：沿用原 AI 总结流程（复用已抓取的 HTML）
+
     Yields: 提示语 → 统计行 → 总结正文（合并转发或纯文本）
     """
-    target = detect_summary_target(text or get_message_text(event))
+    raw_text = text or get_message_text(event)
+    target = detect_summary_target(raw_text)
     if not target:
         return
     name, url = target
+    forced = is_forced_summary_command(raw_text)
 
     if identify_prefix is None:
         identify_prefix = ""
+
+    prefetched_html = ""
+    if name == "微信文章" and not forced:
+        try:
+            prefetched_html = await fetch_page_html(
+                url, timeout=min(60.0, timeout), proxy=proxy_for("summary")
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[R插件][微信图文/文章] 抓取失败 {url}: {exc}")
+            yield event.plain_result(
+                strip_route_links(f"{identify_prefix}{name}解析失败：{exc}\n{url}")
+            )
+            return
+
+        if is_wechat_tuwen(prefetched_html):
+            tuwen = parse_wechat_tuwen(prefetched_html)
+            header = strip_route_links(f"{identify_prefix}微信图文, {tuwen['title']}")
+            lines = build_wechat_tuwen_lines(tuwen, header)
+            desc = strip_route_links(tuwen["desc"])
+            limit = (
+                WX_TUWEN_DESC_LEN_LIMIT
+                if desc_len_limit is None
+                else int(desc_len_limit)
+            )
+            preview_desc = desc if limit <= 0 else truncate_str(desc, limit)
+            preview_text = "\n".join(lines)
+            if preview_desc:
+                preview_text = f"{preview_text}\n\n{preview_desc}"
+            yield event.plain_result(preview_text)
+
+            if limit > 0 and len(desc) > limit:
+                try:
+                    yield await send_forward_message(
+                        event, [[Comp.Plain(header)], [Comp.Plain(desc)]]
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[R插件][微信图文] 全文转发失败，改为纯文本发送：{exc}")
+                    yield event.plain_result(desc)
+
+            if tuwen["images"]:
+                image_paths = await _download_wx_images(
+                    tuwen["images"], proxy=proxy_for("summary")
+                )
+                if image_paths:
+                    components = [Comp.Image.fromFileSystem(p) for p in image_paths]
+                    for result in image_send_results(
+                        event,
+                        components,
+                        use_forward=image_use_forward,
+                        batch=image_batch_threshold,
+                    ):
+                        yield result
+                    for path in image_paths:
+                        release_file(path)
+                else:
+                    yield event.plain_result("微信图文图片下载失败")
+            return
 
     use_yuanbao = bool(use_yuanbao and (yuanbao_cookie or "").strip())
 
@@ -425,9 +752,23 @@ async def process_summary_url(
     yield event.plain_result(f"{identify_prefix}{name}（AI 总结），正在抓取网页并总结，请稍等…")
 
     try:
-        content, html_title = await fetch_page_text(
-            url, max_chars=max_chars, timeout=min(60.0, timeout), proxy=proxy_for("summary")
+        raw_html = prefetched_html or await fetch_page_html(
+            url, timeout=min(60.0, timeout), proxy=proxy_for("summary")
         )
+        if name == "微信文章" and is_wechat_tuwen(raw_html):
+            tuwen = parse_wechat_tuwen(raw_html)
+            html_title = tuwen["title"]
+            content = (
+                f"Title: {tuwen['title']}\n\n{tuwen['desc']}"
+                if tuwen["desc"]
+                else f"Title: {tuwen['title']}"
+            )[:max_chars]
+        else:
+            content = strip_html_to_text(raw_html)
+            if not content:
+                raise RuntimeError("网页正文为空或提取失败")
+            content = content[:max_chars]
+            html_title = page_title(raw_html)
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[R插件][AI总结] 抓取失败 {url}: {exc}")
         yield event.plain_result(

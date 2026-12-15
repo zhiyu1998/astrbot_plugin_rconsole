@@ -772,6 +772,8 @@ class RPlugin(Star):
     async def ai_summary(self, event: AstrMessageEvent) -> AsyncGenerator[Any, None]:
         if not self.summary_enabled or not self._enabled("summary"):
             return
+        if str(event.get_self_id()) == str(event.get_sender_id()):
+            return
         async for result in process_summary_url(
             self.context,
             event,
@@ -785,5 +787,8 @@ class RPlugin(Star):
             use_yuanbao=self.yuanbao_enabled,
             yuanbao_cookie=self.yuanbao_cookie,
             yuanbao_model=self.yuanbao_model,
+            image_use_forward=self.image_use_forward,
+            image_batch_threshold=self.image_batch_threshold,
+            desc_len_limit=self.xhs_desc_len_limit,
         ):
             yield result
