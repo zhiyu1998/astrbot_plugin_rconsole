@@ -357,8 +357,11 @@ async def _handle_bbs(
             if components:
                 yield event.chain_result(components)
             else:
+                limit = effective_video_limit_mb(event, video_size_limit_mb)
                 yield event.plain_result(
-                    f"小黑盒视频超过 {effective_video_limit_mb(event, video_size_limit_mb)}MB 发送上限"
+                    f"小黑盒视频超过 {limit}MB 发送上限"
+                    if limit > 0
+                    else "小黑盒视频无法发送（文件读取失败）"
                 )
             release_video(path)
         else:
@@ -640,8 +643,11 @@ async def _handle_game(
             if components:
                 yield event.chain_result(components)
             else:
+                limit = effective_video_limit_mb(event, video_size_limit_mb)
                 yield event.plain_result(
-                    f"小黑盒游戏视频超过 {effective_video_limit_mb(event, video_size_limit_mb)}MB 发送上限"
+                    f"小黑盒游戏视频超过 {limit}MB 发送上限"
+                    if limit > 0
+                    else "小黑盒游戏视频无法发送（文件读取失败）"
                 )
             release_video(path)
 

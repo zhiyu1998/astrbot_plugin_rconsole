@@ -762,8 +762,11 @@ async def _process_bili_live(
         release_video(path)
     else:
         delete_file(path)
+        limit = effective_video_limit_mb(event, video_size_limit_mb)
         yield event.plain_result(
-            f"直播片段已录好但超过 {effective_video_limit_mb(event, video_size_limit_mb)}MB 发送上限，已跳过"
+            f"直播片段已录好但超过 {limit}MB 发送上限，已跳过"
+            if limit > 0
+            else "直播片段已录好但无法发送（文件读取失败），已跳过"
         )
 
 
@@ -1369,8 +1372,11 @@ async def process_bilibili_url(
         if is_preview:
             yield event.plain_result("预览视频已截取但无法发送：可能超过平台硬限或读取失败。")
         else:
+            limit = effective_video_limit_mb(event, video_size_limit_mb)
             yield event.plain_result(
-                f"视频已下载但无法发送：可能超过大小上限 {effective_video_limit_mb(event, video_size_limit_mb)}MB，或读取失败。"
+                f"视频已下载但无法发送：可能超过大小上限 {limit}MB，或读取失败。"
+                if limit > 0
+                else "视频已下载但无法发送：文件读取失败。"
             )
     release_video(merged)
 

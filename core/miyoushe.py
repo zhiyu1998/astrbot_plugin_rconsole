@@ -164,8 +164,11 @@ async def process_miyoushe_url(
             if components:
                 yield event.chain_result(components)
             else:
+                limit = effective_video_limit_mb(event, video_size_limit_mb)
                 yield event.plain_result(
-                    f"米游社视频超过 {effective_video_limit_mb(event, video_size_limit_mb)}MB 发送上限"
+                    f"米游社视频超过 {limit}MB 发送上限"
+                    if limit > 0
+                    else "米游社视频无法发送（文件读取失败）"
                 )
             release_video(path)
         else:

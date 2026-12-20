@@ -150,10 +150,8 @@ class RPlugin(Star):
         """从 self.config 读取全部配置并应用到运行时（保存后可直接调用）"""
         self.credential = Credential(sessdata=str(self._cfg("BILI_SESSDATA", "")))
         self.video_duration_maximum = int(self._cfg("VIDEO_DURATION_MAXIMUM", 480) or 480)
-        self.video_size_limit_mb = int(self._cfg("VIDEO_SIZE_LIMIT_MB", 30) or 30)
-        # 0/空 → 用默认 30MB：超限只发文字和原链接，避免把几十 MB 的视频塞进消息通道
-        if self.video_size_limit_mb <= 0:
-            self.video_size_limit_mb = 30
+        # 默认 30MB；填 0（或负数）表示不做体积限制（qq_official 仍受 200MB 平台硬限约束）
+        self.video_size_limit_mb = max(0, self._int_cfg("VIDEO_SIZE_LIMIT_MB", 30))
         self.image_batch_threshold = int(self._cfg("IMAGE_BATCH_THRESHOLD", 0) or 0)
         self.image_use_forward = bool(self._cfg("IMAGE_USE_FORWARD", True))
         self.msg_element_limit = int(self._cfg("MSG_ELEMENT_LIMIT", 50) or 50)

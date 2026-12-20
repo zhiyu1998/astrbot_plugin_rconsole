@@ -706,8 +706,11 @@ async def process_xiaohongshu_url(
         if components:
             yield event.chain_result(components)
         else:
+            limit = effective_video_limit_mb(event, video_size_limit_mb)
             yield event.plain_result(
-                f"视频超过 {effective_video_limit_mb(event, video_size_limit_mb)}MB 发送上限，已跳过发送"
+                f"视频超过 {limit}MB 发送上限，已跳过发送"
+                if limit > 0
+                else "视频无法发送（文件读取失败），已跳过发送"
             )
         release_video(video_path)
         return

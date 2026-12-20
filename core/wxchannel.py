@@ -320,7 +320,10 @@ async def process_wxchannel_url(
     if components:
         yield event.chain_result(components)
     else:
+        limit = effective_video_limit_mb(event, video_size_limit_mb)
         yield event.plain_result(
-            f"视频已下载但无法发送：可能超过大小上限 {effective_video_limit_mb(event, video_size_limit_mb)}MB"
+            f"视频已下载但无法发送：可能超过大小上限 {limit}MB"
+            if limit > 0
+            else "视频已下载但无法发送：文件读取失败"
         )
     release_video(path)

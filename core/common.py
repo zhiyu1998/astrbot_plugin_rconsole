@@ -1000,17 +1000,17 @@ def qq_official_limits():
 
 def effective_video_limit_mb(event: Any, max_mb: int = 0) -> int:
     """
-    某个平台本次「真正生效」的体积上限（MB）。
+    某个平台本次「真正生效」的体积上限（MB）；返回 0 表示不做体积限制。
 
     调用方的提示文案如果直接印配置值，在 qq_official 上会和实际判断矛盾
-    （配置 9999 但文件硬限 200）。构造文案时用这个函数取数。
+    （配置 0 不限或 9999，但文件硬限 200）。构造文案时用这个函数取数。
     """
     configured = int(max_mb or 0)
-    if configured <= 0:
-        configured = 30
     if _platform_of(event) in _QQ_OFFICIAL_PLATFORMS:
+        if configured <= 0:
+            return _QQ_OFFICIAL_FILE_HARD_MB
         return min(configured, _QQ_OFFICIAL_FILE_HARD_MB)
-    return configured
+    return max(0, configured)
 
 
 def set_file_service(enabled: bool) -> None:
@@ -1090,7 +1090,7 @@ async def video_components(
     3. 配了全局 callback_api_base：用 file:// 交给 AstrBot 文件服务转 URL。
     4. 兜底：base64://（旧行为，仅在上面的直发路径都不可用时使用）。
 
-    超过 max_mb（MB）时返回空列表，由调用方改发文字提示；ignore_size_limit=True 时跳过配置体积上限检查（仍保留 qq_official 200MB 硬限）。
+    超过 max_mb（MB）时返回空列表，由调用方改发文字提示；max_mb <= 0 或 ignore_size_limit=True 时跳过配置体积上限检查（仍保留 qq_official 200MB 硬限）。
     """
     if not path or not os.path.exists(path):
         return []
@@ -1099,26 +1099,30 @@ async def video_components(
     platform = _platform_of(event)
     is_official = platform in _QQ_OFFICIAL_PLATFORMS
 
-    if ignore_size_limit:
+    configured_mb = int(max_mb or 0)
+    if ignore_size_limit or configured_mb <= 0:
+        # 预览或配置为 0（不限制）：跳过配置上限，仍保留 qq_official 200MB 平台硬限
         if is_official and size_mb > _QQ_OFFICIAL_FILE_HARD_MB:
-            logger.warning(
-                f"[R插件][qq_official] 视频 {size_mb:.1f}MB 超过文件卡片硬限 "
-                f"{_QQ_OFFICIAL_FILE_HARD_MB}MB，跳过发送"
-            )
+            if ignore_size_limit:
+                logger.warning(
+                    f"[R插件][qq_official] 视频 {size_mb:.1f}MB 超过文件卡片硬限 "
+                    f"{_QQ_OFFICIAL_FILE_HARD_MB}MB，跳过发送"
+                )
+            else:
+                logger.warning(
+                    f"[R插件][qq_official] 视频 {size_mb:.1f}MB 超过文件卡片硬限 "
+                    f"{_QQ_OFFICIAL_FILE_HARD_MB}MB（配置为不限制仍无法突破平台限制），跳过发送"
+                )
             return []
     else:
         # 配置上限；qq_official 还要受平台文件硬限约束（配置不能突破硬限）
-        limit_mb = int(max_mb or 0)
-        if limit_mb <= 0:
-            limit_mb = 30
-        if is_official:
-            limit_mb = min(limit_mb, _QQ_OFFICIAL_FILE_HARD_MB)
+        limit_mb = min(configured_mb, _QQ_OFFICIAL_FILE_HARD_MB) if is_official else configured_mb
 
         if size_mb > limit_mb:
-            if is_official and int(max_mb or 0) > _QQ_OFFICIAL_FILE_HARD_MB:
+            if is_official and configured_mb > _QQ_OFFICIAL_FILE_HARD_MB:
                 logger.warning(
                     f"[R插件][qq_official] 视频 {size_mb:.1f}MB 超过文件卡片硬限 "
-                    f"{_QQ_OFFICIAL_FILE_HARD_MB}MB（配置 {max_mb}MB 无法突破平台限制），跳过发送"
+                    f"{_QQ_OFFICIAL_FILE_HARD_MB}MB（配置 {configured_mb}MB 无法突破平台限制），跳过发送"
                 )
             else:
                 logger.warning(
